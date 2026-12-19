@@ -19,6 +19,7 @@
         </activity>
 
         <service android:name=".FloatingService" android:exported="false" />
+        <service android:name=".FreeformService" android:exported="false" />
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
