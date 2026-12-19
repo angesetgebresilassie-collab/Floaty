@@ -6,13 +6,10 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.view.*
 import android.widget.FrameLayout
 import android.widget.TextView
-import android.widget.Toast
 
 /**
  * One floating window = one virtual display. The app inside always renders at
@@ -27,7 +24,6 @@ class FloatingService : Service() {
     }
 
     private lateinit var wm: WindowManager
-    private val main = Handler(Looper.getMainLooper())
     private var count = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -35,19 +31,21 @@ class FloatingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val pkg = intent?.getStringExtra("pkg") ?: return START_NOT_STICKY
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        openWindow(pkg)
+        try {
+            openWindow(pkg)
+        } catch (e: Throwable) {
+            AppLog.d("openWindow failed for $pkg: $e")
+        }
         return START_NOT_STICKY
     }
 
-    private fun toast(msg: String) {
-        main.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-    }
-
     private fun openWindow(pkg: String) {
-        val svc = Shell.service ?: run { toast("Shizuku service not connected"); return }
+        AppLog.d("Open requested: $pkg")
+        val svc = Shell.service ?: run { AppLog.d("ERROR: Shizuku service not connected"); return }
         val component = packageManager.getLaunchIntentForPackage(pkg)?.component?.flattenToShortString()
-            ?: run { toast("No launch activity for $pkg"); return }
+            ?: run { AppLog.d("ERROR: no launch activity for $pkg"); return }
         val label = packageManager.getApplicationInfo(pkg, 0).loadLabel(packageManager).toString()
+        AppLog.d("Component: $component")
 
         val dp = resources.displayMetrics.density
         val titleH = (40 * dp).toInt()
@@ -101,23 +99,31 @@ class FloatingService : Service() {
         // Fixed buffer size: the app sees 1080x2400; the compositor scales it to the window.
         surface.holder.setFixedSize(VIRTUAL_W, VIRTUAL_H)
         surface.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(h: SurfaceHolder) {}
+            override fun surfaceCreated(h: SurfaceHolder) { AppLog.d("Surface created") }
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {
                 if (displayId >= 0) return
+                AppLog.d("Surface ready ${w}x$hh, creating virtual display ${VIRTUAL_W}x$VIRTUAL_H @${VIRTUAL_DPI}dpi")
                 val id = try {
                     svc.createDisplay(h.surface, VIRTUAL_W, VIRTUAL_H, VIRTUAL_DPI)
                 } catch (e: Throwable) {
-                    toast("Display failed: ${e.message ?: e}")
+                    AppLog.d("ERROR createDisplay: $e")
                     return
                 }
                 displayId = id
-                // Launch on a worker thread: the service waits for the display to register first.
+                AppLog.d("Virtual display created: id=$id")
+                // Worker thread: the service waits for the display to register before launching.
                 Thread {
                     val out = try { svc.launch(id, component) } catch (e: Throwable) { "launch failed: $e" }
-                    toast("Display $id: $out")
+                    AppLog.d("am start result: $out")
+                    try {
+                        Thread.sleep(1500)
+                        AppLog.d("Diagnostics after launch:\n" + svc.diagnose(id, pkg))
+                    } catch (e: Throwable) {
+                        AppLog.d("diagnose failed: $e")
+                    }
                 }.start()
             }
-            override fun surfaceDestroyed(h: SurfaceHolder) {}
+            override fun surfaceDestroyed(h: SurfaceHolder) { AppLog.d("Surface destroyed") }
         })
 
         // Touch: map window coordinates back to virtual display coordinates.
@@ -160,11 +166,13 @@ class FloatingService : Service() {
         }
 
         close.setOnClickListener {
+            AppLog.d("Close window, display $displayId")
             if (displayId >= 0) svc.releaseDisplay(displayId)
             wm.removeView(root)
             count = (count - 1).coerceAtLeast(0)
         }
 
         wm.addView(root, lp)
+        AppLog.d("Floating window added")
     }
 }
