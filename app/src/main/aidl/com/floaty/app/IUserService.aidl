@@ -7,6 +7,6 @@ interface IUserService {
     void destroy() = 16777114;
     int createDisplay(in Surface surface, int width, int height, int dpi) = 1;
     void releaseDisplay(int displayId) = 2;
-    void launch(int displayId, String component) = 3;
+    String launch(int displayId, String component) = 3;
     oneway void injectTouch(int displayId, in MotionEvent event) = 4;
 }
