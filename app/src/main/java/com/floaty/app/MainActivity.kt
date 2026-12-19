@@ -14,10 +14,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import rikka.shizuku.Shizuku
 
 data class AppEntry(val label: String, val pkg: String)
@@ -32,29 +40,47 @@ class MainActivity : ComponentActivity() {
             Shell.service = IUserService.Stub.asInterface(binder)
             ready = true
             status = "Ready"
+            AppLog.d("Shizuku user service connected")
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             Shell.service = null
             ready = false
             status = "Shizuku service disconnected"
+            AppLog.d("Shizuku user service disconnected")
         }
     }
 
-    private val binderListener = Shizuku.OnBinderReceivedListener { check() }
+    private val binderListener = Shizuku.OnBinderReceivedListener {
+        AppLog.d("Shizuku binder received")
+        check()
+    }
     private val permListener = Shizuku.OnRequestPermissionResultListener { _, result ->
+        AppLog.d("Shizuku permission result: ${if (result == PackageManager.PERMISSION_GRANTED) "granted" else "denied"}")
         if (result == PackageManager.PERMISSION_GRANTED) bind() else status = "Shizuku permission denied"
     }
 
     private fun check() {
-        if (!Shizuku.pingBinder()) { status = "Start Shizuku first"; return }
+        if (!Shizuku.pingBinder()) {
+            status = "Start Shizuku first"
+            AppLog.d("Shizuku not running (ping failed)")
+            return
+        }
         if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) bind()
-        else Shizuku.requestPermission(0)
+        else {
+            AppLog.d("Requesting Shizuku permission")
+            Shizuku.requestPermission(0)
+        }
     }
 
     private fun bind() {
-        val args = Shizuku.UserServiceArgs(ComponentName(packageName, UserService::class.java.name))
-            .daemon(false).processNameSuffix("floaty").debuggable(false).version(1)
-        Shizuku.bindUserService(args, conn)
+        AppLog.d("Binding Shizuku user service")
+        try {
+            val args = Shizuku.UserServiceArgs(ComponentName(packageName, UserService::class.java.name))
+                .daemon(false).processNameSuffix("floaty").debuggable(false).version(1)
+            Shizuku.bindUserService(args, conn)
+        } catch (e: Throwable) {
+            AppLog.d("ERROR bindUserService: $e")
+        }
     }
 
     private fun loadApps(): List<AppEntry> {
@@ -67,6 +93,7 @@ class MainActivity : ComponentActivity() {
 
     private fun open(pkg: String) {
         if (!Settings.canDrawOverlays(this)) {
+            AppLog.d("Overlay permission missing, opening settings")
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
@@ -81,24 +108,66 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
-                    Column(Modifier.padding(16.dp).statusBarsPadding()) {
-                        Text("Floaty", style = MaterialTheme.typography.headlineMedium)
-                        Text(status, style = MaterialTheme.typography.bodyMedium)
-                        Spacer(Modifier.height(12.dp))
-                        if (!ready) Button(onClick = { check() }) { Text("Connect Shizuku") }
-                        LazyColumn {
-                            items(apps) { app ->
-                                Text(
-                                    app.label,
-                                    Modifier.fillMaxWidth().clickable(enabled = ready) { open(app.pkg) }
-                                        .padding(vertical = 14.dp),
-                                    style = MaterialTheme.typography.bodyLarge
-                                )
-                            }
+                    var showLog by remember { mutableStateOf(false) }
+                    Column(Modifier.padding(16.dp).statusBarsPadding().navigationBarsPadding()) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Text("Floaty", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { showLog = !showLog }) { Text(if (showLog) "Apps" else "Logs") }
                         }
+                        if (showLog) LogScreen() else AppsScreen(apps)
                     }
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun AppsScreen(apps: List<AppEntry>) {
+        Text(status, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(12.dp))
+        if (!ready) Button(onClick = { check() }) { Text("Connect Shizuku") }
+        LazyColumn {
+            items(apps) { app ->
+                Text(
+                    app.label,
+                    Modifier.fillMaxWidth().clickable(enabled = ready) { open(app.pkg) }
+                        .padding(vertical = 14.dp),
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun LogScreen() {
+        val clipboard = LocalClipboardManager.current
+        val ctx = LocalContext.current
+        val scroll = rememberScrollState()
+        val lines = AppLog.lines
+        val text = lines.joinToString("\n")
+
+        LaunchedEffect(lines.size) { scroll.scrollTo(scroll.maxValue) }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { clipboard.setText(AnnotatedString(AppLog.text())) }) { Text("Copy all") }
+            OutlinedButton(onClick = {
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, AppLog.text())
+                ctx.startActivity(Intent.createChooser(send, "Share log"))
+            }) { Text("Share") }
+            OutlinedButton(onClick = { AppLog.clear() }) { Text("Clear") }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("${lines.size} entries. Long-press the text to select part of it.", style = MaterialTheme.typography.bodySmall)
+        Spacer(Modifier.height(8.dp))
+        SelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
+            Text(
+                text.ifEmpty { "Log is empty." },
+                Modifier.verticalScroll(scroll),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
         }
     }
 
