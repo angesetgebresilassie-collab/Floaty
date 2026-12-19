@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
 
     private var status by mutableStateOf("Checking Shizuku…")
     private var ready by mutableStateOf(false)
+    private var freeform by mutableStateOf(true)
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -101,7 +102,9 @@ class MainActivity : ComponentActivity() {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
-        startService(Intent(this, FloatingService::class.java).putExtra("pkg", pkg))
+        val target = if (freeform) FreeformService::class.java else FloatingService::class.java
+        AppLog.d("Mode: ${if (freeform) "Route 1 freeform window" else "Route 2 virtual display"}")
+        startService(Intent(this, target).putExtra("pkg", pkg))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,7 +131,21 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun AppsScreen(apps: List<AppEntry>) {
         Text(status, style = MaterialTheme.typography.bodyMedium)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (freeform) "Freeform windows (Route 1)" else "Virtual display (Route 2)",
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Text(
+                    if (freeform) "Resizable, the app re-lays itself out" else "Fixed layout, needs phone support",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Switch(checked = freeform, onCheckedChange = { freeform = it })
+        }
+        Spacer(Modifier.height(8.dp))
         if (!ready) Button(onClick = { check() }) { Text("Connect Shizuku") }
         LazyColumn {
             items(apps) { app ->
