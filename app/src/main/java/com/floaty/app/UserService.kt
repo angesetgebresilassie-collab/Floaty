@@ -36,6 +36,15 @@ class UserService : IUserService.Stub() {
         MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
     }
 
+    private fun sh(cmd: String): String = try {
+        val p = ProcessBuilder("sh", "-c", "$cmd 2>&1").redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        out.trim()
+    } catch (e: Throwable) {
+        "error: $e"
+    }
+
     override fun destroy() {
         displays.values.forEach { it.release() }
         displays.clear()
@@ -66,16 +75,20 @@ class UserService : IUserService.Stub() {
 
     /** Waits for the display to register with the window manager, launches, returns the output. */
     override fun launch(displayId: Int, component: String): String {
-        return try {
-            Thread.sleep(700)
-            val cmd = "am start --display $displayId -f 0x18000000 -n $component 2>&1"
-            val p = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
-            val out = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            out.replace("\n", " ").trim().take(260)
-        } catch (e: Throwable) {
-            "launch error: $e"
-        }
+        Thread.sleep(700)
+        return sh("am start --display $displayId -f 0x18000000 -n $component").replace("\n", " ").take(300)
+    }
+
+    /** Dumps what the system thinks about our display and where the app ended up. */
+    override fun diagnose(displayId: Int, pkg: String): String {
+        val sb = StringBuilder()
+        sb.appendLine("[props]")
+        sb.appendLine(sh("getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.mi.os.version.name; getprop ro.miui.ui.version.name"))
+        sb.appendLine("[displays]")
+        sb.appendLine(sh("dumpsys display | grep -E 'Display [0-9]+:|mDisplayId=|floaty|flags=' | head -30"))
+        sb.appendLine("[activities: display ids and $pkg]")
+        sb.appendLine(sh("dumpsys activity activities | grep -E 'Display #|mDisplayId=|$pkg' | head -40"))
+        return sb.toString().take(7000)
     }
 
     override fun injectTouch(displayId: Int, event: MotionEvent) {
