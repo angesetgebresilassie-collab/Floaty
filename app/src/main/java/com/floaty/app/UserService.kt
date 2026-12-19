@@ -14,6 +14,9 @@ import kotlin.system.exitProcess
 class UserService : IUserService.Stub() {
 
     private val displays = HashMap<Int, VirtualDisplay>()
+    private val traceBuf = StringBuilder()
+
+    private fun t(s: String) { traceBuf.appendLine(s) }
 
     private val displayManager: DisplayManager by lazy {
         val at = Class.forName("android.app.ActivityThread")
@@ -51,35 +54,62 @@ class UserService : IUserService.Stub() {
         exitProcess(0)
     }
 
-    override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
-        // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
-        var flags = 1 or 8 or (1 shl 6) or (1 shl 8)
-        if (Build.VERSION.SDK_INT >= 33) {
-            // TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED
-            flags = flags or (1 shl 10) or (1 shl 11) or (1 shl 12) or (1 shl 13)
-        }
-        if (Build.VERSION.SDK_INT >= 34) {
-            flags = flags or (1 shl 14) // OWN_FOCUS
-        }
+    /** Tries one set of flags. Returns a real display id (> 0) or -1. */
+    private fun tryCreate(label: String, surface: Surface, w: Int, h: Int, dpi: Int, flags: Int): Int {
         val name = "floaty-${System.nanoTime()}"
-        val vd = displayManager.createVirtualDisplay(name, width, height, dpi, surface, flags)
-            ?: throw IllegalStateException("createVirtualDisplay returned null")
+        val start = System.currentTimeMillis()
+        val vd = try {
+            displayManager.createVirtualDisplay(name, w, h, dpi, surface, flags)
+        } catch (e: Throwable) {
+            t("$label: createVirtualDisplay threw $e")
+            return -1
+        }
+        if (vd == null) { t("$label: createVirtualDisplay returned null"); return -1 }
 
-        // On some phones (seen on TECNO / HiOS) vd.display.displayId comes back as 0,
-        // which is the main screen. Look the display up by its name instead.
-        var id = try { vd.display?.displayId ?: -1 } catch (_: Throwable) { -1 }
+        var id = try { vd.display?.displayId ?: -1 } catch (e: Throwable) { -1 }
+        t("$label: flags=0x${flags.toString(16)} name=$name vd.display.id=$id")
+
         var tries = 0
         while (id <= 0 && tries < 15) {
-            id = displayManager.displays.firstOrNull { it.name == name }?.displayId ?: -1
+            val list = displayManager.displays
+            id = list.firstOrNull { it.name == name }?.displayId ?: -1
+            if (tries == 0 || id > 0) t("$label: displays now = " + list.joinToString { "${it.displayId}:${it.name}" })
             if (id <= 0) Thread.sleep(100)
             tries++
         }
         if (id <= 0) {
+            t("$label: no usable id after ${System.currentTimeMillis() - start}ms, releasing")
             vd.release()
-            throw IllegalStateException("could not find id of virtual display '$name' (got $id)")
+            return -1
         }
         displays[id] = vd
+        t("$label: OK id=$id in ${System.currentTimeMillis() - start}ms")
         return id
+    }
+
+    override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
+        t("createDisplay: SDK ${Build.VERSION.SDK_INT}, ${width}x$height @$dpi")
+        // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
+        val base = 1 or 8 or (1 shl 6) or (1 shl 8)
+        var full = base
+        if (Build.VERSION.SDK_INT >= 33) {
+            // TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED
+            full = full or (1 shl 10) or (1 shl 11) or (1 shl 12) or (1 shl 13)
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            full = full or (1 shl 14) // OWN_FOCUS
+        }
+
+        var id = tryCreate("full", surface, width, height, dpi, full)
+        if (id <= 0 && full != base) id = tryCreate("base", surface, width, height, dpi, base)
+        if (id <= 0) throw IllegalStateException("could not create a virtual display with a real id (see trace)")
+        return id
+    }
+
+    override fun trace(): String {
+        val s = traceBuf.toString().trim()
+        traceBuf.setLength(0)
+        return s
     }
 
     override fun releaseDisplay(displayId: Int) {
@@ -96,8 +126,6 @@ class UserService : IUserService.Stub() {
     /** Dumps what the system thinks about our display and where the app ended up. */
     override fun diagnose(displayId: Int, pkg: String): String {
         val sb = StringBuilder()
-        sb.appendLine("[props]")
-        sb.appendLine(sh("getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.build.display.id"))
         sb.appendLine("[displays]")
         sb.appendLine(sh("dumpsys display | grep -v BrightnessEvent | grep -E 'Display [0-9]+:|mDisplayId=|floaty' | head -20"))
         sb.appendLine("[activities on display $displayId / $pkg]")
