@@ -74,10 +74,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun bind() {
-        AppLog.d("Binding Shizuku user service")
         try {
+            // Version changes on every install, so Shizuku restarts the service process
+            // with the new code instead of reusing a stale one from the previous build.
+            val ver = (packageManager.getPackageInfo(packageName, 0).lastUpdateTime / 1000L).toInt()
+            AppLog.d("Binding Shizuku user service (version $ver)")
             val args = Shizuku.UserServiceArgs(ComponentName(packageName, UserService::class.java.name))
-                .daemon(false).processNameSuffix("floaty").debuggable(false).version(1)
+                .daemon(false).processNameSuffix("floaty").debuggable(false).version(ver)
             Shizuku.bindUserService(args, conn)
         } catch (e: Throwable) {
             AppLog.d("ERROR bindUserService: $e")
