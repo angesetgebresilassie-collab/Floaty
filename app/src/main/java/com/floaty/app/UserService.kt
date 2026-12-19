@@ -61,10 +61,23 @@ class UserService : IUserService.Stub() {
         if (Build.VERSION.SDK_INT >= 34) {
             flags = flags or (1 shl 14) // OWN_FOCUS
         }
-        val vd = displayManager.createVirtualDisplay(
-            "floaty-${System.nanoTime()}", width, height, dpi, surface, flags
-        )
-        val id = vd.display.displayId
+        val name = "floaty-${System.nanoTime()}"
+        val vd = displayManager.createVirtualDisplay(name, width, height, dpi, surface, flags)
+            ?: throw IllegalStateException("createVirtualDisplay returned null")
+
+        // On some phones (seen on TECNO / HiOS) vd.display.displayId comes back as 0,
+        // which is the main screen. Look the display up by its name instead.
+        var id = try { vd.display?.displayId ?: -1 } catch (_: Throwable) { -1 }
+        var tries = 0
+        while (id <= 0 && tries < 15) {
+            id = displayManager.displays.firstOrNull { it.name == name }?.displayId ?: -1
+            if (id <= 0) Thread.sleep(100)
+            tries++
+        }
+        if (id <= 0) {
+            vd.release()
+            throw IllegalStateException("could not find id of virtual display '$name' (got $id)")
+        }
         displays[id] = vd
         return id
     }
@@ -75,6 +88,7 @@ class UserService : IUserService.Stub() {
 
     /** Waits for the display to register with the window manager, launches, returns the output. */
     override fun launch(displayId: Int, component: String): String {
+        if (displayId <= 0) return "refusing to launch on display $displayId (that is the main screen)"
         Thread.sleep(700)
         return sh("am start --display $displayId -f 0x18000000 -n $component").replace("\n", " ").take(300)
     }
@@ -83,12 +97,12 @@ class UserService : IUserService.Stub() {
     override fun diagnose(displayId: Int, pkg: String): String {
         val sb = StringBuilder()
         sb.appendLine("[props]")
-        sb.appendLine(sh("getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.mi.os.version.name; getprop ro.miui.ui.version.name"))
+        sb.appendLine(sh("getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.build.display.id"))
         sb.appendLine("[displays]")
-        sb.appendLine(sh("dumpsys display | grep -E 'Display [0-9]+:|mDisplayId=|floaty|flags=' | head -30"))
-        sb.appendLine("[activities: display ids and $pkg]")
-        sb.appendLine(sh("dumpsys activity activities | grep -E 'Display #|mDisplayId=|$pkg' | head -40"))
-        return sb.toString().take(7000)
+        sb.appendLine(sh("dumpsys display | grep -v BrightnessEvent | grep -E 'Display [0-9]+:|mDisplayId=|floaty' | head -20"))
+        sb.appendLine("[activities on display $displayId / $pkg]")
+        sb.appendLine(sh("dumpsys activity activities | grep -E 'Display #|mDisplayId=|$pkg' | head -30"))
+        return sb.toString().take(5000)
     }
 
     override fun injectTouch(displayId: Int, event: MotionEvent) {
