@@ -4,10 +4,18 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
 import android.view.Surface
+import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /** Runs inside the Shizuku shell process (uid 2000). */
@@ -16,15 +24,80 @@ class UserService : IUserService.Stub() {
     private val displays = HashMap<Int, VirtualDisplay>()
     private val traceBuf = StringBuilder()
 
+    @Synchronized
     private fun t(s: String) { traceBuf.appendLine(s) }
 
-    private val displayManager: DisplayManager by lazy {
-        val at = Class.forName("android.app.ActivityThread")
-        val thread = at.getMethod("systemMain").invoke(null)
-        val sys = at.getMethod("getSystemContext").invoke(thread) as Context
+    /** Unwraps reflection/executor wrappers and keeps the first few stack lines. */
+    private fun root(e: Throwable): String {
+        var c: Throwable = e
+        while (c.cause != null && (c is InvocationTargetException || c is ExecutionException)) c = c.cause!!
+        val frames = c.stackTrace.take(4).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+        return "$c [$frames]"
+    }
+
+    /**
+     * The shell process has no main Looper, and Android's ActivityThread / DisplayManager
+     * need one. This thread becomes the "main" thread and all display work runs on it.
+     */
+    private val mainHandler: Handler by lazy {
+        val ready = CountDownLatch(1)
+        var looper: Looper? = null
+        val th = Thread({
+            try {
+                Looper.prepareMainLooper()
+            } catch (_: Throwable) {
+                try { Looper.prepare() } catch (_: Throwable) {}
+            }
+            looper = Looper.myLooper()
+            ready.countDown()
+            Looper.loop()
+        }, "floaty-main")
+        th.start()
+        ready.await()
+        Handler(looper!!)
+    }
+
+    private fun <T> onMain(block: () -> T): T {
+        val task = FutureTask<T>(Callable { block() })
+        mainHandler.post(task)
+        try {
+            return task.get(20, TimeUnit.SECONDS)
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        }
+    }
+
+    private fun systemContext(): Context {
+        val atCls = Class.forName("android.app.ActivityThread")
+        try {
+            // Lightweight way (same idea scrcpy uses): build an ActivityThread by hand.
+            val ctor = atCls.getDeclaredConstructor()
+            ctor.isAccessible = true
+            val at = ctor.newInstance()
+            atCls.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }.set(null, at)
+            atCls.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(at, true)
+            val ctx = atCls.getDeclaredMethod("getSystemContext").invoke(at) as Context
+            t("context: manual ActivityThread OK")
+            return ctx
+        } catch (e: Throwable) {
+            t("context: manual ActivityThread failed: ${root(e)}")
+        }
+        val thread = atCls.getMethod("systemMain").invoke(null)
+        val ctx = atCls.getMethod("getSystemContext").invoke(thread) as Context
+        t("context: systemMain OK")
+        return ctx
+    }
+
+    private var dm: DisplayManager? = null
+
+    /** Must be called on the main-looper thread. */
+    private fun displayManager(): DisplayManager {
+        dm?.let { return it }
         val ctor = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
         ctor.isAccessible = true
-        ctor.newInstance(FakeContext(sys))
+        val made = ctor.newInstance(FakeContext(systemContext()))
+        dm = made
+        return made
     }
 
     private val inputManager: Any by lazy {
@@ -54,14 +127,20 @@ class UserService : IUserService.Stub() {
         exitProcess(0)
     }
 
-    /** Tries one set of flags. Returns a real display id (> 0) or -1. */
+    /** Tries one set of flags. Returns a real display id (> 0) or -1. Runs on the main-looper thread. */
     private fun tryCreate(label: String, surface: Surface, w: Int, h: Int, dpi: Int, flags: Int): Int {
         val name = "floaty-${System.nanoTime()}"
         val start = System.currentTimeMillis()
-        val vd = try {
-            displayManager.createVirtualDisplay(name, w, h, dpi, surface, flags)
+        val mgr = try {
+            displayManager()
         } catch (e: Throwable) {
-            t("$label: createVirtualDisplay threw $e")
+            t("$label: could not build DisplayManager: ${root(e)}")
+            return -1
+        }
+        val vd = try {
+            mgr.createVirtualDisplay(name, w, h, dpi, surface, flags)
+        } catch (e: Throwable) {
+            t("$label: createVirtualDisplay threw ${root(e)}")
             return -1
         }
         if (vd == null) { t("$label: createVirtualDisplay returned null"); return -1 }
@@ -71,7 +150,7 @@ class UserService : IUserService.Stub() {
 
         var tries = 0
         while (id <= 0 && tries < 15) {
-            val list = displayManager.displays
+            val list = mgr.displays
             id = list.firstOrNull { it.name == name }?.displayId ?: -1
             if (tries == 0 || id > 0) t("$label: displays now = " + list.joinToString { "${it.displayId}:${it.name}" })
             if (id <= 0) Thread.sleep(100)
@@ -87,7 +166,7 @@ class UserService : IUserService.Stub() {
         return id
     }
 
-    override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
+    override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int = onMain {
         t("createDisplay: SDK ${Build.VERSION.SDK_INT}, ${width}x$height @$dpi")
         // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
         val base = 1 or 8 or (1 shl 6) or (1 shl 8)
@@ -103,9 +182,10 @@ class UserService : IUserService.Stub() {
         var id = tryCreate("full", surface, width, height, dpi, full)
         if (id <= 0 && full != base) id = tryCreate("base", surface, width, height, dpi, base)
         if (id <= 0) throw IllegalStateException("could not create a virtual display with a real id (see trace)")
-        return id
+        id
     }
 
+    @Synchronized
     override fun trace(): String {
         val s = traceBuf.toString().trim()
         traceBuf.setLength(0)
@@ -113,7 +193,10 @@ class UserService : IUserService.Stub() {
     }
 
     override fun releaseDisplay(displayId: Int) {
-        displays.remove(displayId)?.release()
+        try {
+            onMain { displays.remove(displayId)?.release() }
+        } catch (_: Throwable) {
+        }
     }
 
     /** Waits for the display to register with the window manager, launches, returns the output. */
@@ -138,7 +221,8 @@ class UserService : IUserService.Stub() {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
             setDisplayId.invoke(event, displayId)
             injectMethod.invoke(inputManager, event, 0)
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            t("inject failed: ${root(e)}")
         } finally {
             event.recycle()
         }
