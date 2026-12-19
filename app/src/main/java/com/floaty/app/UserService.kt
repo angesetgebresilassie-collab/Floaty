@@ -47,8 +47,6 @@ class UserService : IUserService.Stub() {
         var flags = 1 or 8 or (1 shl 6) or (1 shl 8)
         if (Build.VERSION.SDK_INT >= 33) {
             // TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED
-            // Trusted is what lets other apps be placed on this display instead of
-            // falling back to the main screen.
             flags = flags or (1 shl 10) or (1 shl 11) or (1 shl 12) or (1 shl 13)
         }
         if (Build.VERSION.SDK_INT >= 34) {
@@ -66,12 +64,18 @@ class UserService : IUserService.Stub() {
         displays.remove(displayId)?.release()
     }
 
-    override fun launch(displayId: Int, component: String) {
-        // NEW_TASK | MULTIPLE_TASK so an app already open on the main screen
-        // gets a fresh task on our display instead of being brought to front there.
-        Runtime.getRuntime().exec(
-            arrayOf("sh", "-c", "am start --display $displayId -f 0x18000000 -n $component")
-        )
+    /** Waits for the display to register with the window manager, launches, returns the output. */
+    override fun launch(displayId: Int, component: String): String {
+        return try {
+            Thread.sleep(700)
+            val cmd = "am start --display $displayId -f 0x18000000 -n $component 2>&1"
+            val p = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText()
+            p.waitFor()
+            out.replace("\n", " ").trim().take(260)
+        } catch (e: Throwable) {
+            "launch error: $e"
+        }
     }
 
     override fun injectTouch(displayId: Int, event: MotionEvent) {
