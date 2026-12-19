@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -110,7 +111,7 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     var showLog by remember { mutableStateOf(false) }
                     Column(Modifier.padding(16.dp).statusBarsPadding().navigationBarsPadding()) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("Floaty", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
                             TextButton(onClick = { showLog = !showLog }) { Text(if (showLog) "Apps" else "Logs") }
                         }
@@ -138,8 +139,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ColumnScope receiver so Modifier.weight() is available.
     @Composable
-    private fun LogScreen() {
+    private fun ColumnScope.LogScreen() {
         val clipboard = LocalClipboardManager.current
         val ctx = LocalContext.current
         val scroll = rememberScrollState()
