@@ -3,6 +3,7 @@ package com.floaty.app
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.os.Build
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
@@ -43,7 +44,16 @@ class UserService : IUserService.Stub() {
 
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
-        val flags = 1 or 8 or (1 shl 6) or (1 shl 8)
+        var flags = 1 or 8 or (1 shl 6) or (1 shl 8)
+        if (Build.VERSION.SDK_INT >= 33) {
+            // TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED
+            // Trusted is what lets other apps be placed on this display instead of
+            // falling back to the main screen.
+            flags = flags or (1 shl 10) or (1 shl 11) or (1 shl 12) or (1 shl 13)
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            flags = flags or (1 shl 14) // OWN_FOCUS
+        }
         val vd = displayManager.createVirtualDisplay(
             "floaty-${System.nanoTime()}", width, height, dpi, surface, flags
         )
@@ -57,8 +67,10 @@ class UserService : IUserService.Stub() {
     }
 
     override fun launch(displayId: Int, component: String) {
+        // NEW_TASK | MULTIPLE_TASK so an app already open on the main screen
+        // gets a fresh task on our display instead of being brought to front there.
         Runtime.getRuntime().exec(
-            arrayOf("sh", "-c", "am start --display $displayId -n $component")
+            arrayOf("sh", "-c", "am start --display $displayId -f 0x18000000 -n $component")
         )
     }
 
