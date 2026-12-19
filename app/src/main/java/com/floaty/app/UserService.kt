@@ -206,14 +206,18 @@ class UserService : IUserService.Stub() {
         return sh("am start --display $displayId -f 0x18000000 -n $component").replace("\n", " ").take(300)
     }
 
-    /** Dumps what the system thinks about our display and where the app ended up. */
+    /** Asks the system why the app did or did not land on our display. */
     override fun diagnose(displayId: Int, pkg: String): String {
         val sb = StringBuilder()
-        sb.appendLine("[displays]")
-        sb.appendLine(sh("dumpsys display | grep -v BrightnessEvent | grep -E 'Display [0-9]+:|mDisplayId=|floaty' | head -20"))
-        sb.appendLine("[activities on display $displayId / $pkg]")
-        sb.appendLine(sh("dumpsys activity activities | grep -E 'Display #|mDisplayId=|$pkg' | head -30"))
-        return sb.toString().take(5000)
+        sb.appendLine("[features: secondary displays / freeform / multi-window]")
+        sb.appendLine(sh("pm list features | grep -iE 'secondary|freeform|multi_window|multiwindow|picture_in_picture'; echo '(end of features)'"))
+        sb.appendLine("[settings and props]")
+        sb.appendLine(sh("echo force_resizable=\$(settings get global force_resizable_activities) freeform=\$(settings get global enable_freeform_support) low_ram=\$(getprop ro.config.low_ram) go=\$(getprop ro.config.go_edition)"))
+        sb.appendLine("[where is $pkg, display $displayId]")
+        sb.appendLine(sh("dumpsys activity activities | grep -E 'Display #|mDisplayId=$displayId|$pkg' | head -20"))
+        sb.appendLine("[system log about the launch]")
+        sb.appendLine(sh("logcat -d -t 800 -v time | grep -iE 'ActivityTaskManager|ActivityStarter|ActivityTaskSupervisor|WindowManager' | grep -iE 'display|secondary|resiz|not allowed|denied|multi|trusted' | tail -25"))
+        return sb.toString().take(6000)
     }
 
     override fun injectTouch(displayId: Int, event: MotionEvent) {
