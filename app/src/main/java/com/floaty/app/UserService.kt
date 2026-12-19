@@ -1,6 +1,7 @@
 package com.floaty.app
 
 import android.content.Context
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
@@ -23,6 +24,7 @@ class UserService : IUserService.Stub() {
 
     private val displays = HashMap<Int, VirtualDisplay>()
     private val traceBuf = StringBuilder()
+    @Volatile private var binderResizeBroken = false
 
     @Synchronized
     private fun t(s: String) { traceBuf.appendLine(s) }
@@ -35,10 +37,8 @@ class UserService : IUserService.Stub() {
         return "$c [$frames]"
     }
 
-    /**
-     * The shell process has no main Looper, and Android's ActivityThread / DisplayManager
-     * need one. This thread becomes the "main" thread and all display work runs on it.
-     */
+    // ---------------------------------------------------------------- Route 2 (virtual display)
+
     private val mainHandler: Handler by lazy {
         val ready = CountDownLatch(1)
         var looper: Looper? = null
@@ -70,7 +70,6 @@ class UserService : IUserService.Stub() {
     private fun systemContext(): Context {
         val atCls = Class.forName("android.app.ActivityThread")
         try {
-            // Lightweight way (same idea scrcpy uses): build an ActivityThread by hand.
             val ctor = atCls.getDeclaredConstructor()
             ctor.isAccessible = true
             val at = ctor.newInstance()
@@ -90,7 +89,6 @@ class UserService : IUserService.Stub() {
 
     private var dm: DisplayManager? = null
 
-    /** Must be called on the main-looper thread. */
     private fun displayManager(): DisplayManager {
         dm?.let { return it }
         val ctor = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
@@ -127,7 +125,6 @@ class UserService : IUserService.Stub() {
         exitProcess(0)
     }
 
-    /** Tries one set of flags. Returns a real display id (> 0) or -1. Runs on the main-looper thread. */
     private fun tryCreate(label: String, surface: Surface, w: Int, h: Int, dpi: Int, flags: Int): Int {
         val name = "floaty-${System.nanoTime()}"
         val start = System.currentTimeMillis()
@@ -168,15 +165,13 @@ class UserService : IUserService.Stub() {
 
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int = onMain {
         t("createDisplay: SDK ${Build.VERSION.SDK_INT}, ${width}x$height @$dpi")
-        // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
         val base = 1 or 8 or (1 shl 6) or (1 shl 8)
         var full = base
         if (Build.VERSION.SDK_INT >= 33) {
-            // TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED
             full = full or (1 shl 10) or (1 shl 11) or (1 shl 12) or (1 shl 13)
         }
         if (Build.VERSION.SDK_INT >= 34) {
-            full = full or (1 shl 14) // OWN_FOCUS
+            full = full or (1 shl 14)
         }
 
         var id = tryCreate("full", surface, width, height, dpi, full)
@@ -199,14 +194,12 @@ class UserService : IUserService.Stub() {
         }
     }
 
-    /** Waits for the display to register with the window manager, launches, returns the output. */
     override fun launch(displayId: Int, component: String): String {
         if (displayId <= 0) return "refusing to launch on display $displayId (that is the main screen)"
         Thread.sleep(700)
         return sh("am start --display $displayId -f 0x18000000 -n $component").replace("\n", " ").take(300)
     }
 
-    /** Asks the system why the app did or did not land on our display. */
     override fun diagnose(displayId: Int, pkg: String): String {
         val sb = StringBuilder()
         sb.appendLine("[features: secondary displays / freeform / multi-window]")
@@ -230,5 +223,57 @@ class UserService : IUserService.Stub() {
         } finally {
             event.recycle()
         }
+    }
+
+    // ---------------------------------------------------------------- Route 1 (freeform windows)
+
+    /** Finds the top standard task id of a package, or -1. */
+    private fun findTask(pkg: String): Int {
+        val out = sh("dumpsys activity activities | grep -E 'Task\\{[0-9a-f]+ #[0-9]+ type=standard A=[0-9]+:$pkg'")
+        return Regex("#(\\d+) type=standard").find(out)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+    }
+
+    /** Resizes a task. Tries the system binder first, then the `am task resize` shell command. */
+    override fun resizeTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int): String {
+        if (!binderResizeBroken) {
+            try {
+                val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
+                val m = atm.javaClass.getMethod(
+                    "resizeTask", Int::class.javaPrimitiveType, Rect::class.java, Int::class.javaPrimitiveType
+                )
+                m.invoke(atm, taskId, Rect(left, top, right, bottom), 1)
+                return "binder ok"
+            } catch (e: Throwable) {
+                binderResizeBroken = true
+                t("binder resizeTask failed, using shell: ${root(e)}")
+            }
+        }
+        return "shell: " + sh("am task resize $taskId $left $top $right $bottom").replace("\n", " ").take(200)
+    }
+
+    /**
+     * Starts the app in freeform windowing mode, finds its task, applies the bounds and reports
+     * which windowing mode the system actually gave it. First line is TASK:<id> (or -1).
+     */
+    override fun launchFreeform(component: String, pkg: String, left: Int, top: Int, right: Int, bottom: Int): String {
+        val sb = StringBuilder()
+        val started = sh("am start --windowingMode 5 -f 0x18000000 -n $component").replace("\n", " ").take(250)
+        Thread.sleep(1000)
+        val id = findTask(pkg)
+        sb.appendLine("TASK:$id")
+        sb.appendLine("am start: $started")
+        if (id > 0) {
+            sb.appendLine("resize: " + resizeTask(id, left, top, right, bottom))
+            Thread.sleep(400)
+            sb.appendLine("task now: " + sh("dumpsys activity activities | grep -E 'Task\\{[0-9a-f]+ #$id ' | head -2").replace("\n", " ").take(300))
+            sb.appendLine("bounds: " + sh("dumpsys activity activities | grep -A12 -E 'Task\\{[0-9a-f]+ #$id ' | grep -iE 'bounds|mode=' | head -4").replace("\n", " ").take(300))
+        }
+        val tr = trace()
+        if (tr.isNotBlank()) sb.appendLine("service trace: $tr")
+        return sb.toString().trim()
+    }
+
+    override fun forceStop(pkg: String) {
+        sh("am force-stop $pkg")
     }
 }
