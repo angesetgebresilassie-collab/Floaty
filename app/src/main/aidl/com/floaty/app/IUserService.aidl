@@ -9,4 +9,5 @@ interface IUserService {
     void releaseDisplay(int displayId) = 2;
     String launch(int displayId, String component) = 3;
     oneway void injectTouch(int displayId, in MotionEvent event) = 4;
+    String diagnose(int displayId, String pkg) = 5;
 }
