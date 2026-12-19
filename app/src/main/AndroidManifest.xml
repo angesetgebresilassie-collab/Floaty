@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
     <application
+        android:name=".FloatyApp"
         android:label="Floaty"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
