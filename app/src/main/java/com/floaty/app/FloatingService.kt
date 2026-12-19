@@ -39,6 +39,15 @@ class FloatingService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun logTrace(svc: IUserService) {
+        try {
+            val t = svc.trace()
+            if (!t.isNullOrBlank()) AppLog.d("Service trace:\n$t")
+        } catch (e: Throwable) {
+            AppLog.d("trace failed: $e")
+        }
+    }
+
     private fun openWindow(pkg: String) {
         AppLog.d("Open requested: $pkg")
         val svc = Shell.service ?: run { AppLog.d("ERROR: Shizuku service not connected"); return }
@@ -107,10 +116,12 @@ class FloatingService : Service() {
                     svc.createDisplay(h.surface, VIRTUAL_W, VIRTUAL_H, VIRTUAL_DPI)
                 } catch (e: Throwable) {
                     AppLog.d("ERROR createDisplay: $e")
+                    logTrace(svc)
                     return
                 }
                 displayId = id
                 AppLog.d("Virtual display created: id=$id")
+                logTrace(svc)
                 // Worker thread: the service waits for the display to register before launching.
                 Thread {
                     val out = try { svc.launch(id, component) } catch (e: Throwable) { "launch failed: $e" }
